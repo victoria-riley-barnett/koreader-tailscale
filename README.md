@@ -32,20 +32,17 @@ To use a self-hosted [Headscale](https://headscale.net/stable/) server instead o
 
 ## Networking
 
-The plugin picks the networking mode the device supports. With kernel TUN, KOReader's traffic reaches the tailnet transparently. Without a usable kernel TUN, `tailscaled` runs in userspace mode, where only traffic sent to its local proxy reaches the tailnet — whether KOReader uses that proxy is yours to decide, and the plugin never changes KOReader's proxy for you. [The reference](docs/reference.md) covers both modes in full.
-
-HTTPS does not work through that proxy ([koreader/koreader#14693](https://github.com/koreader/koreader/issues/14693)), so userspace mode carries HTTP outbound only. Kernel TUN is the mode that supports the whole client.
-
 | Capability | Kernel TUN | Userspace networking |
 | --- | --- | --- |
 | Inbound to services on the device (Syncthing `:22000`, KOReader SSH `:2222`) | Yes | Yes — TCP is accepted and re-dialed to localhost |
-| Outbound from apps (KOReader, Syncthing) | Transparent | Only through the local proxy |
+| Outbound from apps (KOReader, Syncthing) | Transparent | Only via `tailscaled`'s proxy, `127.0.0.1:1056` (in KOReader: Settings → Network → HTTP proxy, long-press) |
 | Tailscale SSH (`:22`) | Yes | Yes |
 | HTTP proxy `127.0.0.1:1056` | Optional | Required for outbound traffic |
 
 ### On your other devices
 Remember your ports! An example address in my [syncthing client](https://apps.apple.com/us/app/synctrain/id6553985316) on iOS:
-```
+
+```text
 tcp://<kindle.tailscalestuffhere>:22000
 ```
 

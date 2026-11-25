@@ -306,11 +306,12 @@ do
     local order = {}
     p.connectTailscale = function() order[#order + 1] = "connect" end
     p.disconnectTailscale = function() order[#order + 1] = "disconnect" end
-    p.getBackendState = function() return "Running" end
+    local backend_state = "Running"
+    p.getBackendState = function() return backend_state end
     local ret = p:onToggleTailscale()
     check("toggle disconnects when Running", ret == true and order[1] == "disconnect" and #order == 1,
         table.concat(order, ","))
-    p.getBackendState = function() return "Stopped" end
+    backend_state = "Stopped"
     ret = p:onToggleTailscale()
     check("toggle connects when not Running", ret == true and order[2] == "connect" and #order == 2,
         table.concat(order, ","))
