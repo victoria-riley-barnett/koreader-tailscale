@@ -34,6 +34,26 @@ Network setup → **Control plane** takes a Headscale URL and applies on the nex
 
 Plugin config → **Enable Tailscale SSH** passes `--ssh`, serving port `22` on the tailnet address under your ACLs, in either mode; host keys go under `<state dir>/ssh/`. It is independent of KOReader's SSH server on `2222`. From another machine: `tailscale ssh <user>@<device>`.
 
+## Taildrop
+
+Receive is a pull: Taildrop → **Receive files** runs `tailscale file get --conflict=rename <folder>` once, into the folder you type (KOReader's home by default). **Send file** opens KOReader's file browser, then asks which peer, and runs `tailscale file cp <path> <peer>:`. Nothing runs in the background, so files only arrive when you ask for them.
+
+## Accept DNS
+
+Network setup → **Accept DNS** toggles `tailscale set --accept-dns`, which takes effect immediately. It survives reconnects because the start script carries the daemon's stored `CorpDNS` setting forward.
+
+## Diagnostics
+
+**Ping peer** runs `tailscale ping` against a peer you pick and reports the path and DERP relay it took. **Netcheck** runs `tailscale netcheck` for NAT type, UDP reachability and DERP latency. **Bugreport** runs `tailscale bugreport` and gives you the shareable ID to paste into an issue.
+
+## Sign out
+
+Network setup → **Sign out** runs `tailscale logout`, which expires this device's node key; the next connect needs a fresh login. The disconnect entry in the connection row is not the same thing — it only runs `tailscale down` and keeps the key.
+
+## Advertise
+
+Plugin config → **Advertise exit node** and **Advertise routes** map to `tailscale set --advertise-exit-node` and `--advertise-routes`. Routes must be approved in the admin console before peers will use them. Emptying the routes input stops advertising them.
+
 ## Exit nodes and subnet routes
 
 Plugin config → Exit node, and **Accept subnet routes** (on by default). Both apply on the next connect, and in userspace mode they cover only traffic sent through the proxy. Accepted routes outrank the local network, so a route covering the device's own LAN takes it off that LAN while connected.

@@ -87,6 +87,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           ZIP="tailscale.koplugin-${TAG}.zip"
+          # A pre-release tag (1.6.0-rc.1) must not take the "Latest" slot.
+          PRERELEASE=""
+          case "${TAG}" in
+            *-*) PRERELEASE="--prerelease" ;;
+          esac
           gh release create "${TAG}" "${ZIP}" \
             --title "${TAG}" \
-            --generate-notes
+            --generate-notes ${PRERELEASE}

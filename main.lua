@@ -609,6 +609,84 @@ function TailscalePlugin:shellQuote(value)
     return "'" .. value:gsub("'", "'\\''") .. "'"
 end
 
+--- One place that runs the CLI. stderr joins stdout because the setup errors
+-- that matter arrive there, and the callers show the text verbatim rather than
+-- decoding an exit code.
+function TailscalePlugin:tsOutput(args, drop_stderr)
+    local parts = { self:shellQuote(self.ts_bin .. "/tailscale") }
+    for _, arg in ipairs(args or {}) do
+        parts[#parts + 1] = self:shellQuote(arg)
+    end
+    -- netcheck logs to stderr; everything else fails with a message worth showing.
+    local h = io.popen(table.concat(parts, " ") .. (drop_stderr and "" or " 2>&1"))
+    if not h then return "" end
+    local out = h:read("*a") or ""
+    h:close()
+    return out:gsub("^%s+", ""):gsub("%s+$", "")
+end
+
+--- Every result and every refusal in this menu is the same small box.
+function TailscalePlugin:notify(text, timeout)
+    UIManager:show(InfoMessage:new{
+        text = text,
+        timeout = timeout or 3,
+    })
+end
+
+--- Raw command output lands in one long-lived box. Empty is normal for `set`,
+-- which says nothing when it works; a row with a better empty message passes one.
+function TailscalePlugin:showText(text, fallback)
+    self:notify((text and text ~= "") and text or (fallback or _("No output.")), 15)
+end
+
+--- The CLI only answers while the daemon runs, so the rows that need it refuse
+-- the same way instead of each spelling out the same box.
+function TailscalePlugin:whenConnected()
+    if not self:binariesExist() then
+        self:notify(_("Tailscale not installed."))
+        return false
+    end
+    if not self:isRunning() then
+        self:notify(_("Connect to Tailscale first."))
+        return false
+    end
+    return true
+end
+
+--- The rows that take one value (folder, routes, peer) differ only in labels.
+-- onSave receives the text with the edges trimmed; an empty value is a clear.
+function TailscalePlugin:promptText(opts)
+    local dialog
+    dialog = InputDialog:new{
+        title = opts.title,
+        input = opts.input or "",
+        input_hint = opts.input_hint,
+        description = opts.description,
+        buttons = {
+            {
+                {
+                    text = _("Cancel"),
+                    id = "close",
+                    callback = function()
+                        UIManager:close(dialog)
+                    end,
+                },
+                {
+                    text = opts.action or _("Save"),
+                    is_enter_default = true,
+                    callback = function()
+                        local value = (dialog:getInputText() or ""):gsub("^%s+", ""):gsub("%s+$", "")
+                        UIManager:close(dialog)
+                        opts.onSave(value)
+                    end,
+                },
+            },
+        },
+    }
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
+end
+
 function TailscalePlugin:getStartEnvironment(state_dir)
     -- All decisions are made here in Lua and passed to the shell via env vars.
     -- Logs go under the state dir, which is the one place on a read-only
@@ -991,6 +1069,14 @@ function TailscalePlugin:addToMainMenu(menu_items)
     menu_items.tailscale = {
         text = _("Tailscale VPN"),
         sorting_hint = "network",
+        -- The checkbox rides on the parent row, the way SSH's does: tapping the
+        -- box connects or disconnects, tapping the row opens the menu.
+        checked_func = function()
+            return self:isRunning() and self:getCachedBackendState() == "Running"
+        end,
+        checkmark_callback = function()
+            self:onConnectionRowTap()
+        end,
         sub_item_table = {
             {
                 -- Not a checkbox. It reports the connection rather than the
@@ -1007,11 +1093,33 @@ function TailscalePlugin:addToMainMenu(menu_items)
                 end,
             },
             {
+                text = _("Status"),
+                sub_item_table = {
+                    { text = _("Connection"), callback = function() self:showStatus() end },
+                    { text = _("Ping peer…"), callback = function() self:pingPeer() end },
+                    { text = _("Netcheck"), callback = function() self:netcheck() end },
+                    { text = _("Bugreport"), callback = function() self:bugreport() end },
+                },
+            },
+            {
+                text = _("Taildrop"),
+                sub_item_table = {
+                    { text = _("Receive files"), callback = function() self:receiveFiles() end },
+                    { text = _("Send file"), callback = function() self:sendFile() end },
+                },
+            },
+            {
                 text = _("Network setup"),
                 sub_item_table = {
                     {
                         text = _("Scan QR code"),
                         callback = function() self:startQRLogin() end,
+                    },
+                    {
+                        text = _("Accept DNS"),
+                        keep_menu_open = true,
+                        checked_func = function() return self:readAcceptDns() end,
+                        callback = function() self:toggleAcceptDns() end,
                     },
                     {
                         -- A procedure, not an action: the key is created in the
@@ -1026,10 +1134,9 @@ function TailscalePlugin:addToMainMenu(menu_items)
                         text_func = function() return self:controlPlaneLabel() end,
                         callback = function() self:configureHeadscale() end,
                     },
+                    { text = _("Sign out"), callback = function() self:signOut() end },
                 },
             },
-            { text = _("Status"), callback = function() self:showStatus() end },
-            { text = _("Install/Update Tailscale"), callback = function() self:installTailscale() end },
             {
                 text = _("Plugin config"),
                 sub_item_table = {
@@ -1084,6 +1191,15 @@ function TailscalePlugin:addToMainMenu(menu_items)
                             end
                         end
                     },
+                    {
+                        text = _("Advertise exit node"),
+                        keep_menu_open = true,
+                        checked_func = function() return self:advertisingExitNode() end,
+                        callback = function() self:setAdvertiseExitNode(not self:advertisingExitNode()) end,
+                        help_text = _("Makes this device an exit node for others. Approve the route in the admin console."),
+                    },
+                    { text = _("Advertise routes"), callback = function() self:advertiseRoutes() end },
+                    { text = _("Install/Update Tailscale"), callback = function() self:installTailscale() end },
                     { text = _("Uninstall Tailscale"), callback = function() self:uninstallTailscale() end },
                 }
             }
@@ -1294,64 +1410,222 @@ function TailscalePlugin:showStatus()
     })
 end
 
--- ─── configuration ────────────────────────────────────────────────
+--- Taildrop is a pull, not a push: the daemon holds what was sent until the
+-- device asks for it. One get per tap, into a folder the user names, so the
+-- plugin never runs a receiver behind their back.
+function TailscalePlugin:receiveFiles()
+    if not self:whenConnected() then return end
 
---- The Headscale login server is just a URL in a file next to the binaries.
--- Set or clear it here; it takes effect on the next start.
-function TailscalePlugin:configureHeadscale()
-    local path = self:getHeadscaleUrlPath()
+    self:promptText{
+        title = _("Receive files"),
+        input = require("apps/filemanager/filemanagerutil").getHomeFolder(),
+        input_hint = _("Folder to receive into"),
+        description = _("Files sent to this device with Taildrop wait in the daemon's inbox until collected here."),
+        action = _("Receive"),
+        onSave = function(dir) self:receiveFilesInto(dir) end,
+    }
+end
+
+function TailscalePlugin:receiveFilesInto(dir)
+    if dir == "" then return end
+    os.execute("mkdir -p " .. self:shellQuote(dir) .. " 2>/dev/null")
+    -- --conflict=rename: a second file of the same name arrives with a suffix
+    -- instead of being left in the inbox as a skip error.
+    self:showText(self:tsOutput({ "file", "get", "--conflict=rename", dir }), _("No files waiting."))
+end
+
+--- The status JSON is the daemon's own peer list; keep the two fields these
+-- rows act on. Unreadable JSON is an empty tailnet, not an error to report.
+function TailscalePlugin:parsePeers(raw)
+    local ok, parsed = pcall(function() return json.decode(raw or "") end)
+    if not ok or type(parsed) ~= "table" or type(parsed.Peer) ~= "table" then
+        return {}
+    end
+
+    local peers = {}
+    for _, peer in pairs(parsed.Peer) do
+        if type(peer) == "table" then
+            -- DNSName is the name MagicDNS resolves and the one `file cp` wants;
+            -- its trailing dot is DNS syntax, not part of the name.
+            local name = peer.DNSName
+            if type(name) == "string" and name ~= "" then
+                name = name:gsub("%.$", "")
+            elseif type(peer.HostName) == "string" and peer.HostName ~= "" then
+                name = peer.HostName
+            else
+                name = nil
+            end
+            if name then
+                peers[#peers + 1] = { name = name, online = peer.Online == true }
+            end
+        end
+    end
+    -- Peer is keyed by node key, so iteration order is arbitrary; sort to keep
+    -- the menu in the same order on every open.
+    table.sort(peers, function(a, b) return a.name < b.name end)
+    return peers
+end
+
+--- List every peer, offline ones included: pinging a peer that is down is a
+-- legitimate way to learn it is down. Tapping outside cancels.
+function TailscalePlugin:pickPeer(title, cb)
+    local peers = self:parsePeers(self:tsOutput({ "status", "--json" }))
+    if #peers == 0 then
+        self:notify(_("No peers found."))
+        return
+    end
+
     local dialog
-    dialog = InputDialog:new{
-        title = _("Headscale URL"),
-        input = self:readHeadscaleUrl() or "",
-        input_hint = _("https://headscale.example.com"),
-        description = _("Only needed if you run your own Headscale server.\nEveryone else leaves this empty."),
+    local buttons = {}
+    for _, peer in ipairs(peers) do
+        buttons[#buttons + 1] = {{
+            text = peer.name .. (peer.online and "" or " " .. _("(offline)")),
+            callback = function()
+                UIManager:close(dialog)
+                cb(peer.name)
+            end,
+        }}
+    end
+    dialog = ButtonDialog:new{
+        title = title,
+        buttons = buttons,
+    }
+    UIManager:show(dialog)
+end
+
+function TailscalePlugin:pingPeer()
+    if not self:whenConnected() then return end
+    self:pickPeer(_("Ping"), function(name)
+        self:showText(self:tsOutput({ "ping", "--c", "3", name }))
+    end)
+end
+
+function TailscalePlugin:netcheck()
+    if not self:whenConnected() then return end
+    -- The report ends with a DERP list too long for one screen; the nearest
+    -- relays come first, which is the part worth reading.
+    local lines = {}
+    for line in (self:tsOutput({ "netcheck" }, true) or ""):gmatch("[^\n]+") do
+        lines[#lines + 1] = line
+        if #lines == 18 then
+            lines[#lines + 1] = "…"
+            break
+        end
+    end
+    self:showText(table.concat(lines, "\n"))
+end
+
+--- Wants a bug ID to quote to Tailscale support; the output is one short line.
+function TailscalePlugin:bugreport()
+    self:showText(self:tsOutput({ "bugreport" }))
+end
+
+--- The one command that throws state away: logout expires the node key, so the
+-- next login is a new node in the admin console. Ask first.
+function TailscalePlugin:signOut()
+    if not self:whenConnected() then return end
+
+    local dialog
+    dialog = ButtonDialog:new{
+        title = _("Sign out? This expires the device's node key; you will need to log in again."),
         buttons = {
             {
                 {
-                    text = _("Cancel"),
-                    id = "close",
+                    text = _("Sign out"),
                     callback = function()
                         UIManager:close(dialog)
+                        self:tsOutput({ "logout" })
+                        -- The cached state still says Running until the next poll.
+                        self:invalidateBackendState()
+                        self:notify(_("Signed out."))
                     end,
                 },
                 {
-                    text = _("Save"),
-                    is_enter_default = true,
+                    text = _("Cancel"),
                     callback = function()
-                        local value = dialog:getInputText() or ""
-                        value = value:gsub("^%s+", ""):gsub("%s+$", "")
-                        local saved = true
-                        if value == "" then
-                            os.remove(path)
-                        else
-                            local f = io.open(path, "w")
-                            if f then
-                                f:write(value .. "\n")
-                                f:close()
-                            else
-                                saved = false
-                            end
-                        end
                         UIManager:close(dialog)
-                        if saved then
-                            UIManager:show(InfoMessage:new{
-                                text = _("Headscale URL saved. Restart Tailscale to apply."),
-                                timeout = 3
-                            })
-                        else
-                            UIManager:show(InfoMessage:new{
-                                text = _("Could not write ") .. path,
-                                timeout = 6
-                            })
-                        end
                     end,
                 },
             },
         },
     }
     UIManager:show(dialog)
-    dialog:onShowKeyboard()
+end
+
+function TailscalePlugin:buildFileCpArgs(path, peer)
+    return { "file", "cp", path, peer .. ":" }
+end
+
+--- Taildrop push: the daemon queues the file and the peer pulls it the next
+-- time its Tailscale is up, so silence from `file cp` means queued, not received.
+function TailscalePlugin:sendFile()
+    if not self:whenConnected() then return end
+
+    -- KOReader's file browser, not a typed path: it already knows the home
+    -- folder, the mount points and how to page through a directory on e-ink.
+    local PathChooser = require("ui/widget/pathchooser")
+    UIManager:show(PathChooser:new{
+        title = _("Send file"),
+        -- Without a path the chooser opens in KOReader's cwd, not the library.
+        path = require("apps/filemanager/filemanagerutil").getHomeFolder(),
+        select_directory = false,
+        select_file = true,
+        onConfirm = function(path)
+            self:pickPeer(_("Send to"), function(name)
+                self:showText(self:tsOutput(self:buildFileCpArgs(path, name)), _("Sent."))
+            end)
+        end,
+    })
+end
+
+-- ─── configuration ────────────────────────────────────────────────
+
+--- The Headscale login server is just a URL in a file next to the binaries.
+-- Set or clear it here; it takes effect on the next start.
+function TailscalePlugin:configureHeadscale()
+    local path = self:getHeadscaleUrlPath()
+    self:promptText{
+        title = _("Headscale URL"),
+        input = self:readHeadscaleUrl() or "",
+        input_hint = _("https://headscale.example.com"),
+        description = _("Only needed if you run your own Headscale server.\nEveryone else leaves this empty."),
+        onSave = function(value)
+            local saved = true
+            if value == "" then
+                os.remove(path)
+            else
+                local f = io.open(path, "w")
+                if f then
+                    f:write(value .. "\n")
+                    f:close()
+                else
+                    saved = false
+                end
+            end
+            if saved then
+                self:notify(_("Headscale URL saved. Restart Tailscale to apply."))
+            else
+                self:notify(_("Could not write ") .. path, 6)
+            end
+        end,
+    }
+end
+
+--- Accept DNS lives in the daemon's prefs, not in the start script, so it can
+-- be flipped while connected. `get` prints exactly "true" or "false".
+function TailscalePlugin:readAcceptDns()
+    return self:tsOutput({ "get", "accept-dns" }) == "true"
+end
+
+function TailscalePlugin:buildAcceptDnsArgs(enabled)
+    return { "set", "--accept-dns=" .. (enabled and "true" or "false") }
+end
+
+function TailscalePlugin:toggleAcceptDns()
+    if not self:whenConnected() then return end
+    local enabled = not self:readAcceptDns()
+    self:tsOutput(self:buildAcceptDnsArgs(enabled))
+    self:notify(enabled and _("Accept DNS on.") or _("Accept DNS off."))
 end
 
 --- Ask the daemon which exit nodes the tailnet offers. Best effort: if the
@@ -1435,36 +1709,44 @@ end
 --- Fallback for a node the daemon did not list — one that is offline, or a
 -- daemon that is not up yet.
 function TailscalePlugin:enterExitNodeManually()
-    local dialog
-    dialog = InputDialog:new{
+    self:promptText{
         title = _("Exit node"),
         input = (self.settings and self.settings:readSetting("exit_node")) or "",
         input_hint = _("Hostname, MagicDNS name, or Tailscale IP"),
         description = _("Route traffic through this Tailscale exit node."),
-        buttons = {
-            {
-                {
-                    text = _("Cancel"),
-                    id = "close",
-                    callback = function()
-                        UIManager:close(dialog)
-                    end,
-                },
-                {
-                    text = _("Save"),
-                    is_enter_default = true,
-                    callback = function()
-                        local value = dialog:getInputText() or ""
-                        value = value:gsub("^%s+", ""):gsub("%s+$", "")
-                        UIManager:close(dialog)
-                        self:applyExitNode(value)
-                    end,
-                },
-            },
-        },
+        onSave = function(value) self:applyExitNode(value) end,
     }
-    UIManager:show(dialog)
-    dialog:onShowKeyboard()
+end
+
+--- `set` takes the whole list as one argument, so the commas only have to be
+-- well-formed; spaces around them are typing habits.
+function TailscalePlugin:buildAdvertiseRoutesArgs(csv)
+    local cleaned = tostring(csv or ""):gsub("%s*,%s*", ","):gsub("^%s+", ""):gsub("%s+$", "")
+    return { "set", "--advertise-routes=" .. cleaned }
+end
+
+--- Routes are advertised here but only become usable once an admin approves
+-- them, so the description says so and the result goes to the output box.
+function TailscalePlugin:advertiseRoutes()
+    if not self:whenConnected() then return end
+    self:promptText{
+        title = _("Advertise routes"),
+        input_hint = _("10.0.0.0/24, 192.168.1.0/24 — empty clears"),
+        description = _("Each route must be approved in the admin console before the tailnet can use it."),
+        onSave = function(csv)
+            self:showText(self:tsOutput(self:buildAdvertiseRoutesArgs(csv)), _("Routes updated."))
+        end,
+    }
+end
+
+function TailscalePlugin:setAdvertiseExitNode(enabled)
+    if not self:whenConnected() then return end
+    self:tsOutput({ "set", "--advertise-exit-node=" .. (enabled and "true" or "false") })
+    self:notify(enabled and _("Advertising as exit node.") or _("No longer advertising."))
+end
+
+function TailscalePlugin:advertisingExitNode()
+    return self:tsOutput({ "get", "advertise-exit-node" }) == "true"
 end
 
 function TailscalePlugin:uninstallTailscale()
