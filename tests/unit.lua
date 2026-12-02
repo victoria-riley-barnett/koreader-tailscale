@@ -326,8 +326,6 @@ do
 end
 
 -- ─── peers and argument builders ─────────────────────────────────
--- Each helper is guarded: main.lua grows them separately, and this file must
--- keep running (and running the other tests) until they land.
 
 local function list_is(actual, want)
     if type(actual) ~= "table" or #actual ~= #want then return false end
@@ -344,71 +342,58 @@ local function list_shown(v)
     return "{" .. table.concat(parts, ", ") .. "}"
 end
 
-if type(Plugin.parsePeers) == "function" then
-    local p = new_plugin()
-    local peers = p:parsePeers('{"Peer":[{"HostName":"a","DNSName":"a.tail.ts.net.","Online":true},{"HostName":"b"}]}')
-    check("peers: DNSName loses its trailing dot",
-        type(peers) == "table" and peers[1] and peers[1].name == "a.tail.ts.net",
-        peers and peers[1] and peers[1].name)
-    check("peers: Online true reaches the entry",
-        type(peers) == "table" and peers[1] and peers[1].online == true,
-        peers and peers[1] and peers[1].online)
-    check("peers: HostName stands in for a missing DNSName",
-        type(peers) == "table" and peers[2] and peers[2].name == "b",
-        peers and peers[2] and peers[2].name)
-    check("peers: a missing Online reads as false",
-        type(peers) == "table" and peers[2] and peers[2].online == false,
-        peers and peers[2] and peers[2].online)
+local p = new_plugin()
+local peers = p:parsePeers('{"Peer":[{"HostName":"a","DNSName":"a.tail.ts.net.","Online":true},{"HostName":"b"}]}')
+check("peers: DNSName loses its trailing dot",
+    type(peers) == "table" and peers[1] and peers[1].name == "a.tail.ts.net",
+    peers and peers[1] and peers[1].name)
+check("peers: Online true reaches the entry",
+    type(peers) == "table" and peers[1] and peers[1].online == true,
+    peers and peers[1] and peers[1].online)
+check("peers: HostName stands in for a missing DNSName",
+    type(peers) == "table" and peers[2] and peers[2].name == "b",
+    peers and peers[2] and peers[2].name)
+check("peers: a missing Online reads as false",
+    type(peers) == "table" and peers[2] and peers[2].online == false,
+    peers and peers[2] and peers[2].online)
 
-    local ok, empty = pcall(function() return p:parsePeers('{"Peer":{}}') end)
-    check("peers: an empty Peer table yields no entries",
-        ok and type(empty) == "table" and #empty == 0, ok and list_shown(empty) or empty)
+local ok, empty = pcall(function() return p:parsePeers('{"Peer":{}}') end)
+check("peers: an empty Peer table yields no entries",
+    ok and type(empty) == "table" and #empty == 0, ok and list_shown(empty) or empty)
 
-    local ok_bad, bad = pcall(function() return p:parsePeers("not json at all") end)
-    check("peers: malformed JSON gives an empty table, not an error",
-        ok_bad and type(bad) == "table" and next(bad) == nil,
-        ok_bad and list_shown(bad) or bad)
-end
+local ok_bad, bad = pcall(function() return p:parsePeers("not json at all") end)
+check("peers: malformed JSON gives an empty table, not an error",
+    ok_bad and type(bad) == "table" and next(bad) == nil,
+    ok_bad and list_shown(bad) or bad)
 
-if type(Plugin.buildAcceptDnsArgs) == "function" then
-    local p = new_plugin()
-    local args = p:buildAcceptDnsArgs(true)
-    check("accept-dns on is --accept-dns=true",
-        list_is(args, { "set", "--accept-dns=true" }), list_shown(args))
-    args = p:buildAcceptDnsArgs(false)
-    check("accept-dns off is --accept-dns=false",
-        list_is(args, { "set", "--accept-dns=false" }), list_shown(args))
-end
+local p = new_plugin()
+local args = p:buildAcceptDnsArgs(true)
+check("accept-dns on is --accept-dns=true",
+    list_is(args, { "set", "--accept-dns=true" }), list_shown(args))
+args = p:buildAcceptDnsArgs(false)
+check("accept-dns off is --accept-dns=false",
+    list_is(args, { "set", "--accept-dns=false" }), list_shown(args))
 
-if type(Plugin.buildFileCpArgs) == "function" then
-    local p = new_plugin()
-    local args = p:buildFileCpArgs("/mnt/us/x.epub", "kindle-2")
-    check("file cp targets the peer by name",
-        list_is(args, { "file", "cp", "/mnt/us/x.epub", "kindle-2:" }), list_shown(args))
-end
+args = p:buildFileCpArgs("/mnt/us/x.epub", "kindle-2")
+check("file cp targets the peer by name",
+    list_is(args, { "file", "cp", "/mnt/us/x.epub", "kindle-2:" }), list_shown(args))
 
-if type(Plugin.buildAdvertiseRoutesArgs) == "function" then
-    local p = new_plugin()
-    local args = p:buildAdvertiseRoutesArgs(" 10.0.0.0/24 , 192.168.1.0/24 ")
-    check("routes are trimmed and joined with commas",
-        list_is(args, { "set", "--advertise-routes=10.0.0.0/24,192.168.1.0/24" }), list_shown(args))
-    args = p:buildAdvertiseRoutesArgs("")
-    check("empty routes still pass the flag",
-        list_is(args, { "set", "--advertise-routes=" }), list_shown(args))
-end
+args = p:buildAdvertiseRoutesArgs(" 10.0.0.0/24 , 192.168.1.0/24 ")
+check("routes are trimmed and joined with commas",
+    list_is(args, { "set", "--advertise-routes=10.0.0.0/24,192.168.1.0/24" }), list_shown(args))
+args = p:buildAdvertiseRoutesArgs("")
+check("empty routes still pass the flag",
+    list_is(args, { "set", "--advertise-routes=" }), list_shown(args))
 
 -- readAcceptDns reads `tailscale get accept-dns` through tsOutput, so no
 -- io.popen or debug-prefs stub is needed: stub tsOutput on the instance, the
 -- same way the toggle tests stub getBackendState.
-if type(Plugin.readAcceptDns) == "function" then
-    local p = new_plugin()
-    p.tsOutput = function() return "true" end
-    check("accept-dns pref true is on", p:readAcceptDns() == true, p:readAcceptDns())
-    p.tsOutput = function() return "false" end
-    check("accept-dns pref false is off", p:readAcceptDns() == false, p:readAcceptDns())
-    p.tsOutput = function() return "" end
-    check("unreadable accept-dns pref is off", p:readAcceptDns() == false, p:readAcceptDns())
-end
+p.tsOutput = function() return "true" end
+check("accept-dns pref true is on", p:readAcceptDns() == true, p:readAcceptDns())
+p.tsOutput = function() return "false" end
+check("accept-dns pref false is off", p:readAcceptDns() == false, p:readAcceptDns())
+p.tsOutput = function() return "" end
+check("unreadable accept-dns pref is off", p:readAcceptDns() == false, p:readAcceptDns())
 
 -- ─── result ──────────────────────────────────────────────────────
 
