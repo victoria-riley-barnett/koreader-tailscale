@@ -21,9 +21,7 @@ local TailscalePlugin = WidgetContainer:extend{
 local LOGIN_POLL_INTERVAL = 2
 local LOGIN_POLL_TIMEOUT = 300
 
--- The menu asks for the connection state every time it redraws, and each ask
--- costs a subprocess on a slow CPU. Cache briefly so one menu open pays for one
--- call; any action invalidates it.
+-- Each redraw would spawn a subprocess; one menu open should pay for one read.
 local STATE_CACHE_TTL = 2
 
 -- ─── platform detection ───────────────────────────────────────────
@@ -41,9 +39,8 @@ function TailscalePlugin:detectArch()
     return "arm"
 end
 
--- Derive the plugin dir from this module's own path. The DataStorage
--- default is wrong when KOReader loads plugins via extra_plugin_paths
--- (reMarkable), which is why we probe instead of assuming (#35).
+-- DataStorage's default is wrong under extra_plugin_paths (reMarkable), so
+-- derive the dir from this module's own path (#35).
 function TailscalePlugin:detectPluginDir()
     local src = debug.getinfo(1, "S").source or ""
     local dir = src:gsub("^@", ""):gsub("/main%.lua$", "")
@@ -98,12 +95,8 @@ function TailscalePlugin:init()
     end
 end
 
---- Stop Tailscale before KOReader enters USB storage mode, then auto-restart afterwards.
--- KOReader signals USB storage mode by calling UIManager:quit(86) (KO_RC_USBMS); that exit
--- code is used nowhere else, so it is a reliable, USB-specific trigger. tailscaled runs from
--- the partition KOReader wants to export, so it keeps the filesystem busy and must be killed.
--- We wrap UIManager.quit once (it is a singleton, and the plugin is re-instantiated for both
--- ReaderUI and FileManager). The closure captures device-stable paths, not a plugin instance.
+--- tailscaled holds the partition exported over USB, so stop it on KO_RC_USBMS (86).
+-- quit() is wrapped once: the singleton outlives both plugin instances.
 function TailscalePlugin:installUSBMSHook()
     if UIManager._tailscale_usbms_hook then
         return
@@ -136,9 +129,7 @@ function TailscalePlugin:installUSBMSHook()
     end
 end
 
---- After returning from a USB storage session, KOReader restarts cold (no resume event),
--- so we detect the marker left by the quit(86) hook and bring Tailscale back up.
--- Returns true when a restart was scheduled, so autostart does not stack a second one.
+--- KOReader restarts cold after USB storage, so the quit(86) marker is the only trace.
 function TailscalePlugin:resumeAfterUSBMS()
     local marker = self:getRestartMarkerPath()
     local mf = io.open(marker, "r")
@@ -159,20 +150,10 @@ function TailscalePlugin:resumeAfterUSBMS()
     return true
 end
 
---- Start the daemon on launch and let it resume whatever the user last set.
--- The node's up/down state lives in tailscaled's own state file, so a device
--- that was connected reconnects by itself and one the user turned off stays
--- off. That is why there is no "start automatically" setting to disagree with
--- the connection state — and why this must not call `tailscale up`, which would
--- force WantRunning=true and silently undo the user's "off".
---
--- KOReader instantiates the plugin once for FileManager and once for ReaderUI;
--- the flag keeps those two from racing.
---
--- There is no matching resume hook on purpose: on suspend the kernel freezes
--- tailscaled rather than killing it, so the daemon survives with the same PID
--- and reconnects on its own. Leaving Tailscale on therefore costs nothing while
--- the device sleeps, which is what makes "always on" the sane default.
+--- Resume the daemon's own up/down state, so an "off" device stays off.
+-- `tailscale up` would force WantRunning and undo that. The flag keeps FileManager
+-- and ReaderUI from both starting a daemon. No resume hook on purpose: the kernel
+-- freezes tailscaled over suspend, so it reconnects with the same PID.
 function TailscalePlugin:autoStartTailscale()
     if UIManager._tailscale_autostart_done then
         return
@@ -214,8 +195,7 @@ function TailscalePlugin:getDaemonLogPath()
     return self:getLogDir() .. "/tailscaled.log"
 end
 
---- Logs live inside the resolved state dir (tmpfs included) so a read-only
--- rootfs still gets a writable home for them; bin/ may be on one.
+--- Logs sit under the state dir, which is writable even when the rootfs is not.
 function TailscalePlugin:getLogDir()
     return (self._state_dir or self:resolveStateDir()) .. "/logs"
 end
@@ -247,19 +227,14 @@ function TailscalePlugin:hasTunDevice()
     return result:match("yes") ~= nil
 end
 
---- Userspace networking is a persisted setting rather than a marker file, so
--- it can be flipped from the menu. Takes effect on the next start.
+--- Takes effect on the next start.
 function TailscalePlugin:isUserspaceForced()
     if not self.settings then return false end
     return self.settings:readSetting("force_userspace") and true or false
 end
 
---- Normalize what `os.execute` hands back so both Lua runtimes agree.
--- Lua 5.2+ (and Lua 5.4 builds) return `true, "exit", code` on success. KOReader's
--- LuaJIT is built without LUAJIT_ENABLE_LUA52COMPAT, so it returns the raw wait
--- status integer instead and never the boolean. Only accepting the 5.2 shape made
--- every start read as a failure on the device while the daemon was up and
--- connected, which is what this shields against.
+--- KOReader's LuaJIT lacks LUAJIT_ENABLE_LUA52COMPAT, so os.execute returns the
+-- raw wait status rather than `true, "exit", code`. Both shapes must read as success.
 local function execSucceeded(ok, code)
     if ok == true then
         return code == 0
@@ -273,10 +248,8 @@ local function run(cmd)
     return execSucceeded(ok, code)
 end
 
---- Subnet routes default on, which is what the plugin has always passed. Off is
--- for a subnet router that advertises the device's own LAN: tailscaled puts
--- accepted routes ahead of the main table, so replies to LAN peers go into the
--- tunnel and the device drops off its own network. Takes effect on the next connect.
+--- Off is for a router whose routes cover its own LAN: accepted routes outrank
+-- the main table, so the device drops off that network. The next connect applies it.
 function TailscalePlugin:acceptsRoutes()
     if not self.settings then return true end
     return self.settings:readSetting("accept_routes") ~= false
@@ -290,18 +263,14 @@ end
 
 -- ─── state directory resolution (formerly shell logic) ────────────
 
--- tailscaled.state holds the node's private keys, so where it lives decides
--- who can clone the node. These are the filesystems e-readers export over USB
--- mass storage (Kobo and PocketBook vfat, Kindle's fuse layer over /mnt/us):
--- anything there is readable by every computer the device is plugged into.
+-- tailscaled.state holds the node's keys, so a state dir on a partition the
+-- device exports over USB is readable by every computer it is plugged into.
 local function isSharedFsType(fstype)
     return fstype == "vfat" or fstype == "msdos" or fstype == "exfat"
         or fstype == "ntfs" or fstype == "ntfs3" or fstype:match("^fuse") ~= nil
 end
 
--- The user partitions e-readers hand to a computer. The filesystem type alone
--- does not catch them all: MTP Kindles can export an ext4 /mnt/us, which looks
--- private to the check above but is just as readable from any computer.
+-- The filesystem type misses MTP Kindles, which export /mnt/us as ext4.
 local SHARED_STORAGE_ROOTS = { "/mnt/us", "/mnt/base-us", "/mnt/onboard", "/mnt/ext1" }
 
 local function isUnderSharedRoot(path)
@@ -318,12 +287,9 @@ local function isVolatileFsType(fstype)
     return fstype == "tmpfs" or fstype == "ramfs" or fstype == "devtmpfs"
 end
 
--- Persistent, root-only homes off the user partition, tried in order when the
--- plugin's own bin/ is on a shared filesystem. Named for this plugin so they
--- never collide with a system tailscaled's /var/lib/tailscale.
---   /var/local: Kindle's persistent system partition
---   /usr/local: Kobo's root filesystem
---   /var/lib:   everything else
+-- Persistent, root-only homes off the user partition: Kindle /var/local, Kobo
+-- /usr/local, then /var/lib. Named for this plugin so they never collide with a
+-- system tailscaled's own state dir.
 local PRIVATE_STATE_DIRS = {
     "/var/local/koreader-tailscale",
     "/usr/local/koreader-tailscale",
@@ -331,14 +297,13 @@ local PRIVATE_STATE_DIRS = {
 }
 local STATE_FILES = { "tailscaled.state", "tailscaled.log.conf" }
 
--- Last resort when no private dir works: state on tmpfs, copied back to bin/
--- by stop_tailscale.sh — but only while this marker says that mode is active.
+-- Last resort: state on tmpfs, copied back into bin/ by stop_tailscale.sh, but
+-- only while this marker says that mode is active.
 local TMPFS_STATE_DIR = "/tmp/tailscale"
 local TMPFS_COPY_BACK_MARKER = TMPFS_STATE_DIR .. "/.copy_back_to_bin"
 
---- Filesystem type of the mount holding `path`: the longest mount point in
--- /proc/mounts that prefixes it, the later entry winning a tie (overmounts).
--- nil when the mount table cannot be read.
+--- Longest mount point in /proc/mounts that covers `path`; a tie goes to the
+-- later line, which is the overmount. nil when the table cannot be read.
 function TailscalePlugin:fsTypeOf(path, mounts_file)
     local f = io.open(mounts_file or "/proc/mounts", "r")
     if not f then return nil end
@@ -358,10 +323,8 @@ function TailscalePlugin:fsTypeOf(path, mounts_file)
     return best_type
 end
 
---- Create `dir` root-only and confirm it really is private and persistent:
--- its parent must already exist (we never invent /var/lib on a device that has
--- none), its filesystem must be neither shared nor volatile, and the 0700 mode
--- must actually have stuck.
+--- Root-only, private and persistent, or nothing: the parent must exist, the
+-- filesystem must be neither shared nor volatile, and 0700 must have stuck.
 function TailscalePlugin:preparePrivateDir(dir)
     local fstype = self:fsTypeOf(dir)
     if not fstype or isSharedFsType(fstype) or isVolatileFsType(fstype) then
@@ -378,9 +341,7 @@ function TailscalePlugin:preparePrivateDir(dir)
     return out:match("^drwx%-%-%-%-%-%-") ~= nil
 end
 
---- Move node state out of bin/ into `dir`. Runs on every start so it also
--- cleans up after an old daemon that rewrote bin/ on its way down: a copy
--- already in `dir` is the one in use, so it wins and the bin/ copy is dropped.
+--- A copy already in `dir` is the live one, so it wins and bin/ loses its copy.
 function TailscalePlugin:migrateStateOutOfBin(dir)
     for _, f in ipairs(STATE_FILES) do
         local src = self.ts_bin .. "/" .. f
@@ -478,12 +439,11 @@ end
 function TailscalePlugin:readAuthKey()
     local f = io.open(self:getAuthKeyPath(), "r")
     if not f then return nil end
-    -- Scan lines for a valid key, skipping comments and blank lines
+    -- A comment line or a blank line is not a key: tskey- (Tailscale) or hskey-auth-
+    -- (Headscale).
     for raw_line in f:lines() do
         local line = raw_line:gsub("^%s+", ""):gsub("%s+$", "")
-        -- Skip comment lines (#) and blanks
         if line ~= "" and not line:match("^#") then
-            -- Accept Tailscale (tskey-) and Headscale (hskey-auth-) formats
             if line:match("^tskey%-") or line:match("^hskey%-auth%-") then
                 f:close()
                 return line
@@ -510,20 +470,9 @@ end
 -- ─── command builders (Lua owns all flag decisions) ───────────────
 
 function TailscalePlugin:resolveTunFlag()
-    -- Prefer a usable kernel TUN device, with an escape hatch for unstable
-    -- e-reader kernels. Pass both the flag and selected mode to the executor.
-    --
-    -- The two modes are not interchangeable, so it is worth being precise about
-    -- what userspace networking does. tailscaled still accepts inbound TCP, but
-    -- it terminates the connection inside its own userspace netstack and then
-    -- re-dials 127.0.0.1:<the same port> as an ordinary local client. Two
-    -- consequences follow, and both are load-bearing here:
-    --   * inbound peers look like they came from localhost, which is why the
-    --     daemon sees 127.0.0.1 rather than the tailnet address;
-    --   * routing an exit node is never transparent — it only works for traffic
-    --     sent through the SOCKS5/HTTP proxy on 1055/1056, which KOReader is not
-    --     configured for: pointing it at a proxy is the user's call.
-    -- Kernel TUN has neither limitation, hence the preference for it.
+    -- Userspace mode terminates inbound TCP in its own netstack and re-dials
+    -- 127.0.0.1:<port>, so peers look local and an exit node only works through
+    -- the proxy on 1055/1056. Kernel TUN has neither limit, hence the preference.
     if self:isUserspaceForced() then
         self._tun_flag = "--tun=userspace-networking"
         self._network_mode = "userspace (forced)"
@@ -536,9 +485,8 @@ function TailscalePlugin:resolveTunFlag()
     end
 end
 
---- The flag set Lua owns. DNS is deliberately not here: start_tailscale.sh
--- carries the daemon's stored CorpDNS value forward, so `tailscale set
--- --accept-dns=...` sticks instead of being overridden by the plugin.
+--- The flag set Lua owns. DNS is not here: start_tailscale.sh carries the
+-- daemon's stored CorpDNS forward, so `set --accept-dns` sticks.
 function TailscalePlugin:networkingFlags()
     local flags = self:acceptsRoutes() and "--accept-routes" or "--accept-routes=false"
     flags = flags .. (self:sshEnabled() and " --ssh" or " --ssh=false")
@@ -546,8 +494,6 @@ function TailscalePlugin:networkingFlags()
 end
 
 function TailscalePlugin:buildUpCommand()
-    -- Lua decides every flag and credential here; the executor only assembles
-    -- the command line from the TS_* env vars it is handed.
     self._up_flags = self:networkingFlags()
     self._up_auth_key = self:readAuthKey()
     self._up_headscale_url = self:readHeadscaleUrl()
@@ -556,10 +502,8 @@ end
 -- tmpfs, so a staged key never touches the user partition.
 local AUTH_KEY_STAGE_DIR = "/tmp/tailscale-auth"
 
---- Hand the key to `tailscale up` as a root-only file (`--auth-key=file:`)
--- rather than as a value: argv shows in `ps`, and an env var would be
--- inherited by tailscaled for its whole lifetime. start_tailscale.sh deletes
--- the file as soon as `up` returns. nil when it cannot be staged.
+--- Hand the key over as a root-only file (`--auth-key=file:`): argv shows in
+-- `ps`, and an env var would be inherited by tailscaled. nil when it fails.
 function TailscalePlugin:stageAuthKey(key)
     local path = AUTH_KEY_STAGE_DIR .. "/authkey"
     local qdir = self:shellQuote(AUTH_KEY_STAGE_DIR)
@@ -580,11 +524,9 @@ function TailscalePlugin:stageAuthKey(key)
     return path
 end
 
---- The key only matters until the node is signed in; from then on the node's
--- own state carries its identity. Left in bin/ it would let anyone with the
--- device, or a USB cable to it, enrol their own machines in the tailnet, so it
--- goes — unless state is on tmpfs, where a crash loses the identity and the key
--- is what gets the node back in. Returns true when the key was deleted.
+--- Once the node is signed in, its own state carries the identity; the key would
+-- let anyone who touches the device enrol machines. Kept on tmpfs, where a crash
+-- loses the identity. Returns true when the key was deleted.
 function TailscalePlugin:forgetAuthKey()
     if not self._state_persistent then
         return false
@@ -609,9 +551,8 @@ function TailscalePlugin:shellQuote(value)
     return "'" .. value:gsub("'", "'\\''") .. "'"
 end
 
---- One place that runs the CLI. stderr joins stdout because the setup errors
--- that matter arrive there, and the callers show the text verbatim rather than
--- decoding an exit code.
+--- One place that runs the CLI, with stderr folded in: the setup errors that
+-- matter arrive there and callers show the text verbatim.
 function TailscalePlugin:tsOutput(args, drop_stderr)
     local parts = { self:shellQuote(self.ts_bin .. "/tailscale") }
     for _, arg in ipairs(args or {}) do
@@ -633,17 +574,22 @@ function TailscalePlugin:notify(text, timeout)
     })
 end
 
---- Raw command output lands in one long-lived box. Empty is normal for `set`,
--- which says nothing when it works; a row with a better empty message passes one.
+--- Empty output is normal for `set`; a row with a better message passes one.
 function TailscalePlugin:showText(text, fallback)
     self:notify((text and text ~= "") and text or (fallback or _("No output.")), 15)
 end
 
---- The CLI only answers while the daemon runs, so the rows that need it refuse
--- the same way instead of each spelling out the same box.
+--- The one refusal for a missing install, shared by every row that needs it.
+function TailscalePlugin:requireInstalled()
+    if self:binariesExist() then
+        return true
+    end
+    self:notify(_("Tailscale not installed.\nUse 'Install/Update Tailscale' first."), 4)
+    return false
+end
+
 function TailscalePlugin:whenConnected()
-    if not self:binariesExist() then
-        self:notify(_("Tailscale not installed."))
+    if not self:requireInstalled() then
         return false
     end
     if not self:isRunning() then
@@ -653,8 +599,8 @@ function TailscalePlugin:whenConnected()
     return true
 end
 
---- The rows that take one value (folder, routes, peer) differ only in labels.
--- onSave receives the text with the edges trimmed; an empty value is a clear.
+--- The rows that take one value differ only in labels. onSave gets the text with
+-- the edges trimmed; an empty value is a clear.
 function TailscalePlugin:promptText(opts)
     local dialog
     dialog = InputDialog:new{
@@ -688,9 +634,7 @@ function TailscalePlugin:promptText(opts)
 end
 
 function TailscalePlugin:getStartEnvironment(state_dir)
-    -- All decisions are made here in Lua and passed to the shell via env vars.
-    -- Logs go under the state dir, which is the one place on a read-only
-    -- rootfs that is guaranteed writable (tmpfs included).
+    -- Logs go under the state dir, the one place a read-only rootfs leaves writable.
     local logs_dir = state_dir and (state_dir .. "/logs") or self:getLogDir()
     local env = "TS_BIN=" .. self:shellQuote(self.ts_bin)
         .. " TS_STATEDIR=" .. self:shellQuote(state_dir)
@@ -714,12 +658,9 @@ function TailscalePlugin:getStartEnvironment(state_dir)
     return env
 end
 
---- Run the start script. With `opts.daemon_only` the daemon comes up without a
--- following `tailscale up`, so it adopts the up/down state in its own state file
--- instead of having one forced on it. That is the launch path; the connect path
--- passes nothing and gets a full `up`.
+--- The launch path passes `daemon_only`, so the daemon adopts the up/down state
+-- in its own state file instead of having one forced on it.
 function TailscalePlugin:execStartScript(opts)
-    -- Shell script is a dumb executor — all decisions are already made.
     local state_dir = self:resolveStateDir()
     self:ensureLoopback()
     self:resolveTunFlag()
@@ -739,7 +680,7 @@ function TailscalePlugin:execStartScript(opts)
     return execSucceeded(ok, code)
 end
 
---- Launch path: bring the daemon up, touch nothing else.
+--- Launch path: daemon only, no `up`.
 function TailscalePlugin:startDaemon()
     return self:execStartScript{ daemon_only = true }
 end
@@ -750,7 +691,6 @@ function TailscalePlugin:execStopScript()
 end
 
 function TailscalePlugin:execInstallScript()
-    -- Returns io.popen handle so caller can capture output
     return io.popen("TS_BIN=" .. self:shellQuote(self.ts_bin) .. " TS_ARCH=" .. self:shellQuote(self.ts_arch)
         .. " sh " .. self:shellQuote(self.plugin_dir .. "/bin/install-tailscale.sh") .. " 2>&1")
 end
@@ -762,10 +702,8 @@ end
 
 -- ─── login (non-blocking) ─────────────────────────────────────────
 
---- Read BackendState and AuthURL straight out of `tailscale status --json`.
--- The daemon answers this even while it waits for a login, so it is a plain
--- read that never blocks. string.match rather than the JSON library: we only
--- need these two scalars, and the daemon is not ours to trust with a parse.
+--- string.match rather than the JSON library: we need two scalars, and the
+-- daemon answers even while it waits for a login, so this never blocks.
 function TailscalePlugin:getBackendState()
     local h = io.popen(self:shellQuote(self.ts_bin .. "/tailscale") .. " status --json 2>/dev/null")
     if not h then return nil, nil end
@@ -775,10 +713,8 @@ function TailscalePlugin:getBackendState()
         raw:match('"AuthURL"%s*:%s*"([^"]*)"')
 end
 
---- Poll the backend state while a login is pending, instead of blocking the
--- UI on `tailscale up`. The scheduled function is stored on self because
--- UIManager:unschedule keys on the function reference — an anonymous closure
--- could never be cancelled (KOReader #9124).
+--- Stored on self: UIManager:unschedule keys on the function reference, so an
+-- anonymous closure could never be cancelled (KOReader #9124).
 function TailscalePlugin:startLoginPolling()
     if self._poll_fn then
         return -- already polling; never stack overlapping timers
@@ -809,8 +745,7 @@ function TailscalePlugin:startLoginPolling()
     UIManager:scheduleIn(LOGIN_POLL_INTERVAL, self._poll_fn)
 end
 
---- Stop polling. Safe to call from inside the poll function and safe to call
--- when nothing is scheduled.
+--- Safe to call from inside the poll function, and when nothing is scheduled.
 function TailscalePlugin:stopLoginPolling()
     local fn = self._poll_fn
     self._poll_fn = nil
@@ -819,8 +754,7 @@ function TailscalePlugin:stopLoginPolling()
     end
 end
 
---- The backend reached Running: take down any sign-in UI still on screen and
--- finish the connection the way a plain successful start would have.
+--- Running: close any sign-in UI still on screen, then report the connection.
 function TailscalePlugin:onLoginComplete()
     local signed_in_interactively = self._sign_in_offered
     if self._sign_in_qr then
@@ -848,15 +782,10 @@ function TailscalePlugin:onLoginTimeout()
     })
 end
 
---- Explicit QR entry point, reached from Network setup and from the state row. The
--- auth URL only exists once tailscaled has asked the control plane for one, so
--- a cold device connects first and the poll hands the code over when it lands.
+--- The auth URL only exists once tailscaled has asked the control plane for one,
+-- so a cold device connects first and the poll hands the code over.
 function TailscalePlugin:startQRLogin()
-    if not self:binariesExist() then
-        UIManager:show(InfoMessage:new{
-            text = _("Tailscale not installed.\nUse 'Install/Update Tailscale' first."),
-            timeout = 4,
-        })
+    if not self:requireInstalled() then
         return
     end
     local state, auth_url = self:getBackendState()
@@ -879,9 +808,8 @@ function TailscalePlugin:startQRLogin()
     self:connectTailscale()
 end
 
---- QR path: encode the URL for a phone camera. QRMessage (and the qrencode
--- encoder behind it) can be missing from a build, so the require is protected
--- and a failure falls back to plain text instead of erroring.
+--- QRMessage and qrencode can be missing from a build, so the require is
+-- protected and a failure falls back to text.
 function TailscalePlugin:showSignInQRCode(auth_url)
     local ok, QRMessage = pcall(require, "ui/widget/qrmessage")
     if ok and QRMessage then
@@ -904,8 +832,7 @@ function TailscalePlugin:showSignInQRCode(auth_url)
     self:showAuthUrlText(auth_url)
 end
 
---- Fallback when QR support is missing: the URL still has to be readable and
--- selectable, never an error.
+--- No QR support: the URL still has to be readable and selectable, never an error.
 function TailscalePlugin:showAuthUrlText(auth_url)
     local ok, TextViewer = pcall(require, "ui/widget/textviewer")
     if ok and TextViewer then
@@ -923,8 +850,7 @@ function TailscalePlugin:showAuthUrlText(auth_url)
     })
 end
 
---- Auth key path: the key is read from a file next to the binaries, so say
--- exactly where it goes and offer to re-check without a restart.
+--- Say where the key goes, and offer to re-check without a restart.
 function TailscalePlugin:showAuthKeyHelp()
     local msg = InfoMessage:new{
         text = _("Save your Tailscale auth key in:\n") .. self:getAuthKeyPath()
@@ -957,8 +883,7 @@ function TailscalePlugin:showAuthKeyHelp()
     UIManager:show(dialog)
 end
 
---- Re-read the key file after the user has dropped a key in place; a valid key
--- now means Tailscale can be restarted with it.
+--- A valid key now means Tailscale can be restarted with it.
 function TailscalePlugin:checkAuthKeyAgain()
     if not self:readAuthKey() then
         UIManager:show(InfoMessage:new{
@@ -976,8 +901,7 @@ end
 
 -- ─── user-facing actions ──────────────────────────────────────────
 
---- Backend state, cached for a moment. The menu asks on every redraw and each
--- ask is a subprocess; actions invalidate the cache so the next redraw is live.
+--- STATE_CACHE_TTL; every action invalidates it.
 function TailscalePlugin:getCachedBackendState()
     local now = os.time()
     local cached = self._state_cache
@@ -993,9 +917,8 @@ function TailscalePlugin:invalidateBackendState()
     self._state_cache = nil
 end
 
---- What the top-level row says. It reports the connection, not the process: a
--- daemon that is up but signed out is not connected, and the checkbox this
--- replaced said it was, which was the most misleading thing in the menu.
+--- Reports the connection, not the process: a daemon that is up but signed out
+-- is not connected, and the checkbox this replaced said it was.
 function TailscalePlugin:connectionLabel()
     if not self:binariesExist() then
         return _("Not installed")
@@ -1016,15 +939,10 @@ function TailscalePlugin:connectionLabel()
     return _("Starting…")
 end
 
---- One control for connect, disconnect and sign-in. The label above says which
--- of the three this tap will do, so the row never surprises you.
+--- The label above says which of connect, disconnect and sign-in this tap does.
 function TailscalePlugin:onConnectionRowTap(after)
     local done = function() if after then after() end end
-    if not self:binariesExist() then
-        UIManager:show(InfoMessage:new{
-            text = _("Tailscale not installed.\nUse 'Install/Update Tailscale' first."),
-            timeout = 4,
-        })
+    if not self:requireInstalled() then
         return done()
     end
     -- The user just asked, so read live rather than trusting the menu's cache.
@@ -1041,9 +959,7 @@ function TailscalePlugin:onConnectionRowTap(after)
     done()
 end
 
---- Names the control plane the device is joined to. Almost everyone is on
--- Tailscale's own, so the label says "(default)" outright and the row can be
--- read and skipped rather than opened to find out.
+--- Almost everyone is on Tailscale's own plane, so the row answers instead of asking.
 function TailscalePlugin:controlPlaneLabel()
     local url = self:readHeadscaleUrl()
     if url and url ~= "" then
@@ -1052,7 +968,7 @@ function TailscalePlugin:controlPlaneLabel()
     return _("Control plane") .. ": " .. _("Tailscale (default)")
 end
 
---- One label for the one exit-node decision. Reads as a state, not a prompt.
+--- One label for the one exit-node decision.
 function TailscalePlugin:exitNodeLabel()
     local node = self.settings and self.settings:readSetting("exit_node") or ""
     if self.settings and self.settings:readSetting("use_exit_node") and node ~= "" then
@@ -1079,9 +995,7 @@ function TailscalePlugin:addToMainMenu(menu_items)
         end,
         sub_item_table = {
             {
-                -- Not a checkbox. It reports the connection rather than the
-                -- process, and tapping it does whatever the label says: sign
-                -- in, connect, or drop off.
+                -- Not a checkbox: it reports the connection, not the process.
                 text_func = function() return self:connectionLabel() end,
                 keep_menu_open = true,
                 callback = function(touchmenu_instance)
@@ -1122,15 +1036,11 @@ function TailscalePlugin:addToMainMenu(menu_items)
                         callback = function() self:toggleAcceptDns() end,
                     },
                     {
-                        -- A procedure, not an action: the key is created in the
-                        -- admin console and dropped in a file, so this opens the
-                        -- instructions and offers to re-check.
+                        -- The key comes from the admin console: this only says where it goes.
                         text = _("Use an auth key"),
                         callback = function() self:showAuthKeyHelp() end,
                     },
                     {
-                        -- Reads "Tailscale (default)" for almost everyone, so
-                        -- the row answers the question instead of asking it.
                         text_func = function() return self:controlPlaneLabel() end,
                         callback = function() self:configureHeadscale() end,
                     },
@@ -1141,9 +1051,6 @@ function TailscalePlugin:addToMainMenu(menu_items)
                 text = _("Plugin config"),
                 sub_item_table = {
                     {
-                        -- One row, one decision. The pair this replaces let you
-                        -- reach "enabled but no node chosen", where the start
-                        -- script checks both and quietly does nothing.
                         text_func = function() return self:exitNodeLabel() end,
                         callback = function() self:configureExitNode() end,
                     },
@@ -1268,20 +1175,12 @@ end
 
 -- ─── connect / disconnect ─────────────────────────────────────────
 
+--- No connectivity preflight: a network can block DNS or ICMP and still pass
+-- control and relay traffic, and tailscaled reconnects on its own (#60).
 function TailscalePlugin:connectTailscale()
-    if not self:binariesExist() then
-        UIManager:show(InfoMessage:new{
-            text = _("Tailscale not installed.\nPlease run 'Install Tailscale' first."),
-            timeout = 3,
-        })
+    if not self:requireInstalled() then
         return
     end
-    -- Do not preflight internet access here. Networks may block public DNS or
-    -- ICMP while still allowing Tailscale's control and relay traffic, and
-    -- tailscaled is designed to stay running and reconnect when connectivity
-    -- becomes available.
-    -- Show a persistent message before the blocking call so the user knows
-    -- why the UI is unresponsive while Tailscale is coming up.
     local starting_msg = InfoMessage:new{
         text = _("Starting Tailscale...\nThis may take a moment."),
         timeout = 0  -- persistent until dismissed explicitly
@@ -1293,12 +1192,9 @@ function TailscalePlugin:connectTailscale()
     self:invalidateBackendState()
 
     UIManager:close(starting_msg)
-    -- Trust the process over the shell's exit status: the daemon can be up and
-    -- serving even when the script reported non-zero, and telling the user a
-    -- working Tailscale failed is worse than staying quiet about a failure.
+    -- Trust the process over the exit status: the daemon can serve while the
+    -- script reports non-zero, and a false failure is the worse message.
     if ok or self:isRunning() then
-        -- The daemon may be waiting on an interactive login; watch for it
-        -- rather than blocking, and hand the user a real sign-in UI if so.
         self:stopLoginPolling()
         self:startLoginPolling()
         UIManager:show(InfoMessage:new{
@@ -1315,16 +1211,15 @@ function TailscalePlugin:connectTailscale()
 end
 
 function TailscalePlugin:disconnectTailscale()
-    -- The poll would otherwise keep running against a daemon we just killed
-    -- and could hand out a QR code for a connection that no longer exists.
+    -- Otherwise the poll runs against a killed daemon and can hand out a QR code
+    -- for a connection that no longer exists.
     self:stopLoginPolling()
     self:execStopScript()
     self:invalidateBackendState()
     UIManager:show(InfoMessage:new{ text = _("Tailscale disconnected"), timeout = 2 })
 end
 
---- Dispatcher entry point: the same decision as the connection row, with no
--- menu to update afterwards.
+--- Dispatcher entry point: the connection row's decision, minus the menu.
 function TailscalePlugin:onToggleTailscale()
     self:invalidateBackendState()
     if self:getBackendState() == "Running" then
@@ -1337,10 +1232,9 @@ end
 
 -- ─── status ───────────────────────────────────────────────────────
 
---- Status lines from `tailscale status --json`, or nil when the blob cannot be
--- read at all. A non-empty but undecodable body must return nil too: callers
--- fall back to `tailscale ip`, and a silent empty summary used to hide the
--- addresses exactly when parsing was the thing that failed.
+--- nil for an unreadable blob, and for a non-empty body that will not decode:
+-- callers fall back to `tailscale ip`, and an empty summary used to hide the
+-- addresses exactly when parsing was what failed.
 function TailscalePlugin:summaryFromStatusJSON(raw)
     if not raw or raw == "" then return nil end
     local ok, parsed = pcall(function() return json.decode(raw) end)
@@ -1370,11 +1264,7 @@ function TailscalePlugin:summaryFromStatusJSON(raw)
 end
 
 function TailscalePlugin:showStatus()
-    if not self:binariesExist() then
-        UIManager:show(InfoMessage:new{
-            text = _("Tailscale not installed."),
-            timeout = 3,
-        })
+    if not self:requireInstalled() then
         return
     end
 
@@ -1395,7 +1285,6 @@ function TailscalePlugin:showStatus()
             table.insert(lines, line)
         end
     else
-        -- Fallback to terse commands
         local ip_h = io.popen(self:shellQuote(self.ts_bin .. "/tailscale") .. " ip 2>/dev/null")
         if ip_h then
             local ips = (ip_h:read("*a") or ""):gsub("%s+$", "\n"):gsub("\n+", ", ")
@@ -1410,9 +1299,8 @@ function TailscalePlugin:showStatus()
     })
 end
 
---- Taildrop is a pull, not a push: the daemon holds what was sent until the
--- device asks for it. One get per tap, into a folder the user names, so the
--- plugin never runs a receiver behind their back.
+--- A pull, not a push: the daemon holds what was sent until the device asks.
+-- One get per tap, into a folder the user names, never a receiver in the background.
 function TailscalePlugin:receiveFiles()
     if not self:whenConnected() then return end
 
@@ -1430,12 +1318,11 @@ function TailscalePlugin:receiveFilesInto(dir)
     if dir == "" then return end
     os.execute("mkdir -p " .. self:shellQuote(dir) .. " 2>/dev/null")
     -- --conflict=rename: a second file of the same name arrives with a suffix
-    -- instead of being left in the inbox as a skip error.
+    -- rather than staying in the inbox as a skip error.
     self:showText(self:tsOutput({ "file", "get", "--conflict=rename", dir }), _("No files waiting."))
 end
 
---- The status JSON is the daemon's own peer list; keep the two fields these
--- rows act on. Unreadable JSON is an empty tailnet, not an error to report.
+--- Unreadable JSON is an empty tailnet, not an error to report.
 function TailscalePlugin:parsePeers(raw)
     local ok, parsed = pcall(function() return json.decode(raw or "") end)
     if not ok or type(parsed) ~= "table" or type(parsed.Peer) ~= "table" then
@@ -1445,8 +1332,8 @@ function TailscalePlugin:parsePeers(raw)
     local peers = {}
     for _, peer in pairs(parsed.Peer) do
         if type(peer) == "table" then
-            -- DNSName is the name MagicDNS resolves and the one `file cp` wants;
-            -- its trailing dot is DNS syntax, not part of the name.
+            -- The name MagicDNS resolves, and the one `file cp` wants; the trailing
+            -- dot is DNS syntax, not part of the name.
             local name = peer.DNSName
             if type(name) == "string" and name ~= "" then
                 name = name:gsub("%.$", "")
@@ -1460,14 +1347,12 @@ function TailscalePlugin:parsePeers(raw)
             end
         end
     end
-    -- Peer is keyed by node key, so iteration order is arbitrary; sort to keep
-    -- the menu in the same order on every open.
+    -- Peer is keyed by node key, so iteration order is arbitrary.
     table.sort(peers, function(a, b) return a.name < b.name end)
     return peers
 end
 
---- List every peer, offline ones included: pinging a peer that is down is a
--- legitimate way to learn it is down. Tapping outside cancels.
+--- Offline peers are listed on purpose: pinging one is how you learn it is down.
 function TailscalePlugin:pickPeer(title, cb)
     local peers = self:parsePeers(self:tsOutput({ "status", "--json" }))
     if #peers == 0 then
@@ -1502,8 +1387,7 @@ end
 
 function TailscalePlugin:netcheck()
     if not self:whenConnected() then return end
-    -- The report ends with a DERP list too long for one screen; the nearest
-    -- relays come first, which is the part worth reading.
+    -- The DERP list at the end is longer than a screen; the nearest relays come first.
     local lines = {}
     for line in (self:tsOutput({ "netcheck" }, true) or ""):gmatch("[^\n]+") do
         lines[#lines + 1] = line
@@ -1515,13 +1399,13 @@ function TailscalePlugin:netcheck()
     self:showText(table.concat(lines, "\n"))
 end
 
---- Wants a bug ID to quote to Tailscale support; the output is one short line.
+--- The output is one short line: an ID to quote to Tailscale support.
 function TailscalePlugin:bugreport()
     self:showText(self:tsOutput({ "bugreport" }))
 end
 
 --- The one command that throws state away: logout expires the node key, so the
--- next login is a new node in the admin console. Ask first.
+-- next login creates a new node. Ask first.
 function TailscalePlugin:signOut()
     if not self:whenConnected() then return end
 
@@ -1556,13 +1440,12 @@ function TailscalePlugin:buildFileCpArgs(path, peer)
     return { "file", "cp", path, peer .. ":" }
 end
 
---- Taildrop push: the daemon queues the file and the peer pulls it the next
--- time its Tailscale is up, so silence from `file cp` means queued, not received.
+--- Silence from `file cp` means queued, not received: the peer pulls it later.
 function TailscalePlugin:sendFile()
     if not self:whenConnected() then return end
 
-    -- KOReader's file browser, not a typed path: it already knows the home
-    -- folder, the mount points and how to page through a directory on e-ink.
+    -- KOReader's browser, not a typed path: it knows the home folder and pages
+    -- well on e-ink.
     local PathChooser = require("ui/widget/pathchooser")
     UIManager:show(PathChooser:new{
         title = _("Send file"),
@@ -1580,8 +1463,7 @@ end
 
 -- ─── configuration ────────────────────────────────────────────────
 
---- The Headscale login server is just a URL in a file next to the binaries.
--- Set or clear it here; it takes effect on the next start.
+--- A URL in a file next to the binaries. Next start applies it.
 function TailscalePlugin:configureHeadscale()
     local path = self:getHeadscaleUrlPath()
     self:promptText{
@@ -1611,8 +1493,7 @@ function TailscalePlugin:configureHeadscale()
     }
 end
 
---- Accept DNS lives in the daemon's prefs, not in the start script, so it can
--- be flipped while connected. `get` prints exactly "true" or "false".
+--- `get` prints exactly "true" or "false".
 function TailscalePlugin:readAcceptDns()
     return self:tsOutput({ "get", "accept-dns" }) == "true"
 end
@@ -1628,9 +1509,8 @@ function TailscalePlugin:toggleAcceptDns()
     self:notify(enabled and _("Accept DNS on.") or _("Accept DNS off."))
 end
 
---- Ask the daemon which exit nodes the tailnet offers. Best effort: if the
--- daemon is down, signed out, or the binary predates `exit-node list`, this
--- returns nothing and the menu still offers None and manual entry.
+--- Best effort: a daemon that is down, signed out, or older than `exit-node list`
+-- returns nothing, and the menu still offers None and manual entry.
 function TailscalePlugin:listExitNodes()
     local nodes = {}
     if not self:isRunning() then return nodes end
@@ -1647,9 +1527,8 @@ function TailscalePlugin:listExitNodes()
     return nodes
 end
 
---- Selecting a node sets both halves of the decision; None clears both. That
--- is the whole point of collapsing the old checkbox + hostname pair: the
--- "enabled but no node chosen" state no longer exists to get stuck in.
+--- Both halves of the decision move together, so "enabled but no node chosen"
+-- cannot happen.
 function TailscalePlugin:applyExitNode(host)
     if host and host ~= "" then
         self.settings:saveSetting("exit_node", host)
@@ -1706,8 +1585,7 @@ function TailscalePlugin:configureExitNode()
     UIManager:show(self._exit_node_dialog)
 end
 
---- Fallback for a node the daemon did not list — one that is offline, or a
--- daemon that is not up yet.
+--- For a node the daemon did not list: offline, or the daemon is not up yet.
 function TailscalePlugin:enterExitNodeManually()
     self:promptText{
         title = _("Exit node"),
@@ -1718,15 +1596,13 @@ function TailscalePlugin:enterExitNodeManually()
     }
 end
 
---- `set` takes the whole list as one argument, so the commas only have to be
--- well-formed; spaces around them are typing habits.
+--- `set` takes the list as one argument, so only the commas have to be clean.
 function TailscalePlugin:buildAdvertiseRoutesArgs(csv)
     local cleaned = tostring(csv or ""):gsub("%s*,%s*", ","):gsub("^%s+", ""):gsub("%s+$", "")
     return { "set", "--advertise-routes=" .. cleaned }
 end
 
---- Routes are advertised here but only become usable once an admin approves
--- them, so the description says so and the result goes to the output box.
+--- Only usable once an admin approves the route, which the description says.
 function TailscalePlugin:advertiseRoutes()
     if not self:whenConnected() then return end
     self:promptText{
@@ -1757,7 +1633,7 @@ function TailscalePlugin:uninstallTailscale()
     -- Nothing must be left polling once the binaries are gone.
     self:stopLoginPolling()
     self:execUninstallScript()
-    -- The script only knows bin/ and /tmp; the private state dirs are ours.
+    -- The uninstall script knows bin/ and /tmp; the private state dirs are ours.
     for _, dir in ipairs(PRIVATE_STATE_DIRS) do
         os.execute("rm -rf " .. self:shellQuote(dir) .. " 2>/dev/null")
     end
