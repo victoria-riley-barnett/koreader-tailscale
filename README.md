@@ -47,38 +47,6 @@ Remember your ports! An example address in my [syncthing client](https://apps.ap
 tcp://<kindle.tailscalestuffhere>:22000
 ```
 
-## Manual installation
-
-If the automatic installation fails, install the binaries by hand.
-
-1. Download the binaries for your architecture (`arm` for ARMv7, `arm64` for
-ARM64) from [pkgs.tailscale.com/stable](https://pkgs.tailscale.com/stable/).
-
-```sh
-wget https://pkgs.tailscale.com/stable/tailscale_<version>_arm.tgz
-wget https://pkgs.tailscale.com/stable/tailscale_<version>_arm.tgz.sha256
-echo "$(cat tailscale_<version>_arm.tgz.sha256)  tailscale_<version>_arm.tgz" | sha256sum -c
-```
-
-2. Transfer the archive to the device's plugin `bin` directory. See the
-[platform paths](docs/reference.md#platform-paths) for common locations.
-
-```sh
-scp -P 2222 tailscale_<version>_arm.tgz root@<device-ip>:/path/to/tailscale.koplugin/bin/
-```
-
-Then, on the device:
-
-```sh
-cd /path/to/tailscale.koplugin/bin
-tar xzf tailscale_<version>_arm.tgz
-mv tailscale_*/tailscale tailscale_*/tailscaled ./
-rm -rf tailscale_* tailscale_<version>_arm.tgz
-chmod +x tailscale tailscaled
-```
-
-3. Start Tailscale from the plugin menu and sign in.
-
 ## Credits
 
 Inspired by [mitanshu7/tailscale_kual](https://github.com/mitanshu7/tailscale_kual), our `.sh` access to Tailscale is essentially the same.
