@@ -48,6 +48,6 @@ tcp://<kindle.tailscalestuffhere>:22000
 
 ## Credits
 
-Inspired by [mitanshu7/tailscale_kual](https://github.com/mitanshu7/tailscale_kual), our `.sh` access to Tailscale is essentially the same.
+Inspired by [mitanshu7/tailscale_kual](https://github.com/mitanshu7/tailscale_kual), who added the client to other kindle hacking internals. Our scripts to use the Tailscale binary are essentially the same.
 
 MIT License.
