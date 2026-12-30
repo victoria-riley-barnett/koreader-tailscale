@@ -7,9 +7,9 @@ A tailscale client for KOReader, allowing you to connect your e-reader to your t
 
 I was extremely tired of looking up short-lived IP addresses and reconfiguring sync plugins. This plugin addresses the disposability problem head-on, virtualizing a persistent network connection by allowing KOReader traffic to go through Tailscale (or [Headscale](https://headscale.net)).
 
-This connection enables services like Syncthing and SSH to work seamlessly across your tailnet devices as you change networks.
+This connection enables services like Syncthing and SSH to work seamlessly across your tailnet as you and your devices change networks.
 
-Most testing has been on two Kindles I own, but we are able to implement platform fixes (mostly file path variety or service swaps). See the [reference](docs/reference.md) for device-specific paths and behavior.
+Most testing has been on two Kindles I own, but the community has been able to implement platform fixes (mostly file path variety or service swaps). See the [reference](docs/reference.md) for device-specific paths and behavior.
 
 Please create an [issue](https://github.com/victoria-riley-barnett/koreader-tailscale/issues) if you have any problems. Feedback and contributions are welcome!
 
@@ -34,13 +34,13 @@ To use a self-hosted [Headscale](https://headscale.net/stable/) server instead o
 
 | Capability | Kernel TUN | Userspace networking |
 | --- | --- | --- |
-| Inbound to services on the device (Syncthing `:22000`, KOReader SSH `:2222`) | Yes | Yes — TCP is accepted and re-dialed to localhost |
+| Inbound to services (Syncthing `:22000`, KOReader SSH `:2222`) | Yes | Yes — TCP is accepted and re-dialed to localhost |
 | Outbound from apps (KOReader, Syncthing) | Transparent | Only via `tailscaled`'s proxy, `127.0.0.1:1056` (in KOReader: Settings → Network → HTTP proxy, long-press) |
 | Tailscale SSH (`:22`) | Yes | Yes |
 | Taildrop (send/receive via the plugin menu) | Yes | Yes |
 | HTTP proxy `127.0.0.1:1056` | Optional | Required for outbound traffic |
 
-### On your other devices
+### On other devices
 Remember your ports! An example address in my [syncthing client](https://apps.apple.com/us/app/synctrain/id6553985316) on iOS:
 
 ```text
