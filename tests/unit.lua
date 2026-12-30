@@ -395,6 +395,13 @@ check("accept-dns pref false is off", p:readAcceptDns() == false, p:readAcceptDn
 p.tsOutput = function() return "" end
 check("unreadable accept-dns pref is off", p:readAcceptDns() == false, p:readAcceptDns())
 
+-- An offline peer needs a translated label; a shadowed `_` crashed KOReader here.
+p.tsOutput = function()
+    return '{"Peer":{"a":{"HostName":"alpha","Online":true},"b":{"HostName":"beta","Online":false}}}'
+end
+local picked_ok, picked_err = pcall(function() p:pickPeer("Ping", function() end) end)
+check("peer picker survives an offline peer", picked_ok, picked_err)
+
 -- ─── result ──────────────────────────────────────────────────────
 
 print(string.format("\n%d passed, %d failed", passed, failed))

@@ -1362,8 +1362,9 @@ function TailscalePlugin:pickPeer(title, cb)
 
     local dialog
     local buttons = {}
-    for _, peer in ipairs(peers) do
-        buttons[#buttons + 1] = {{
+    -- Not `for _`: the body needs gettext's _ for the offline label.
+    for i, peer in ipairs(peers) do
+        buttons[i] = {{
             text = peer.name .. (peer.online and "" or " " .. _("(offline)")),
             callback = function()
                 UIManager:close(dialog)
