@@ -28,8 +28,7 @@ Please create an [issue](https://github.com/victoria-riley-barnett/koreader-tail
 
 The file should contain only the key: `tskey-...` or `hskey-auth-...`.
 
-To use a self-hosted [Headscale](https://headscale.net/stable/) server instead of the official control plane, go to Network setup → **Control plane** and enter your server URL. Headscale's [getting started](https://headscale.net/stable/usage/getting-started/) covers creating a user and a pre-auth key.
-
+To use a self-hosted [Headscale](https://headscale.net/stable/) server instead of the official control plane, go to Network setup → **Control plane** and enter your server URL. See Headscale's [getting started](https://headscale.net/stable/usage/getting-started/) page.
 ## Networking
 
 | Capability | Kernel TUN | Userspace networking |
