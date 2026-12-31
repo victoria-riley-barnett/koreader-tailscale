@@ -17,7 +17,7 @@ Please create an [issue](https://github.com/victoria-riley-barnett/koreader-tail
 1. Tailscale account (or a self-hosted [Headscale](https://headscale.net/stable/) server).
 2. Download the plugin from the
 [releases page](https://github.com/victoria-riley-barnett/koreader-tailscale/releases) and copy `tailscale.koplugin` into KOReader's `plugins` folder.
-3. Restart KOReader and tap Network → Tailscale VPN → Plugin config → Install/Update Tailscale.
+3. Restart KOReader and tap Network → Tailscale VPN → Install/Update Tailscale.
 4. Sign in by scanning the QR code with your phone, or use an auth key file. See the [Sign in](#sign-in) section for details.
 
 ## Sign in
